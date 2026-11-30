@@ -45,7 +45,7 @@
 
           src = ./.;
 
-          cargoHash = "sha256-z5GvtAmsYUKq4iWuuPSykh8OqhLzzRBnec/HNhAWKrs=";
+          cargoHash = "sha256-wxkCsBZo7D0IFdFFWLEZdv0h2pvP5+7vtiCLRakXY/g=";
 
           inherit nativeBuildInputs buildInputs;
 

@@ -161,6 +161,11 @@ fn handle_list_key(list: &mut ListState, key: KeyEvent) -> Action {
 
 /// Handle key events in commit history view
 fn handle_changelog_key(cs: &mut ChangelogState, key: KeyEvent) -> Action {
+    // A lock is running: ignore input until it finishes.
+    if cs.is_locking() {
+        return Action::None;
+    }
+
     // Check if we're in confirm dialog
     if cs.is_confirming() {
         return handle_confirm_key(cs, key);
@@ -196,8 +201,10 @@ fn handle_confirm_key(cs: &mut ChangelogState, key: KeyEvent) -> Action {
                 return Action::ShowWarning("Cannot generate lock URL for this input".to_string());
             };
 
+            let input_name = cs.input.input_name().clone();
+            cs.start_locking();
             Action::ConfirmLock {
-                input_name: cs.input.input_name().clone(),
+                input_name,
                 lock_url,
             }
         }

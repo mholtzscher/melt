@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{TimeZone, Utc};
 use git2::{Cred, FetchOptions, RemoteCallbacks, Repository};
@@ -28,6 +29,9 @@ pub struct GitService {
     /// GitHub token for API authentication (optional)
     github_token: Option<String>,
     timeouts: crate::config::Timeouts,
+    /// One lock per cache directory, so concurrent clones/fetches of the same
+    /// repository take turns instead of colliding.
+    repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 impl GitService {
@@ -57,7 +61,25 @@ impl GitService {
             client,
             github_token,
             timeouts,
+            repo_locks: Arc::default(),
         }
+    }
+
+    /// A copy of this service whose operations stop when `cancel_token` is cancelled.
+    pub fn with_cancel_token(&self, cancel_token: CancellationToken) -> Self {
+        Self {
+            cancel_token,
+            ..self.clone()
+        }
+    }
+
+    /// The lock guarding the cache directory at `path`.
+    fn repo_lock(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .repo_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.entry(path.to_path_buf()).or_default().clone()
     }
 
     /// Try to get a GitHub token from the `gh` CLI.
@@ -274,6 +296,7 @@ impl GitService {
     async fn check_git_updates(&self, input: &GitInput) -> Result<usize, GitError> {
         let clone_url = ensure_clone_url(input)?;
         let cache_path = self.cache_path(&clone_url);
+        let repo_lock = self.repo_lock(&cache_path);
         let reference = input.reference().map(ToOwned::to_owned);
         let rev = input.rev().to_string();
         let cancel = self.cancel_token.clone();
@@ -283,6 +306,9 @@ impl GitService {
         let result = tokio::time::timeout(
             self.timeouts.git_update_check,
             tokio::task::spawn_blocking(move || {
+                let _guard = repo_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if cancel.is_cancelled() {
                     return Err(GitError::CloneFailed("Cancelled".to_string()));
                 }
@@ -497,6 +523,7 @@ impl GitService {
     async fn get_git_changelog(&self, input: &GitInput) -> Result<ChangelogData, GitError> {
         let clone_url = ensure_clone_url(input)?;
         let cache_path = self.cache_path(&clone_url);
+        let repo_lock = self.repo_lock(&cache_path);
         let reference = input.reference().map(ToOwned::to_owned);
         let rev = input.rev().to_string();
         let cancel = self.cancel_token.clone();
@@ -504,6 +531,9 @@ impl GitService {
         let result = tokio::time::timeout(
             self.timeouts.git_changelog,
             tokio::task::spawn_blocking(move || {
+                let _guard = repo_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if cancel.is_cancelled() {
                     return Err(GitError::CloneFailed("Cancelled".to_string()));
                 }
@@ -883,5 +913,129 @@ mod tests {
     fn test_urlencoding() {
         assert_eq!(urlencoding("owner/repo"), "owner%2Frepo");
         assert_eq!(urlencoding("simple"), "simple");
+    }
+}
+
+#[cfg(test)]
+mod tear_cache_race {
+    use super::*;
+    use crate::model::{CloneUrl, GitRef, GitRev};
+    use tear_pbt::prelude::*;
+
+    /// A local origin repo on branch `main` with `1 + ahead` commits; returns the first commit's sha.
+    fn origin(dir: &Path, ahead: usize) -> String {
+        let repo = Repository::init(dir).unwrap();
+        let sig = git2::Signature::now("t", "t@example.invalid").unwrap();
+        let mut parent: Option<git2::Oid> = None;
+        let mut first = None;
+        for i in 0..=ahead {
+            let mut idx = repo.index().unwrap();
+            std::fs::write(dir.join("f"), i.to_string()).unwrap();
+            idx.add_path(Path::new("f")).unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            let parents: Vec<git2::Commit> = parent
+                .iter()
+                .map(|o| repo.find_commit(*o).unwrap())
+                .collect();
+            let refs: Vec<&git2::Commit> = parents.iter().collect();
+            let oid = repo
+                .commit(
+                    Some("refs/heads/main"),
+                    &sig,
+                    &sig,
+                    &format!("c{i}"),
+                    &tree,
+                    &refs,
+                )
+                .unwrap();
+            first.get_or_insert(oid);
+            parent = Some(oid);
+        }
+        repo.set_head("refs/heads/main").unwrap();
+        first.unwrap().to_string()
+    }
+
+    /// Several inputs backed by the same repository (e.g. two branches of one
+    /// repo, or a history view opened while checks run) share one cache dir.
+    /// Each must still get a correct answer.
+    #[tear_pbt::test]
+    fn same_repo_checks_share_cache_safely() {
+        property(
+            (
+                gen::usize_range(1..=4),
+                gen::usize_range(0..=3),
+                gen::bool(),
+            ),
+            |cx, (k, ahead, with_changelog)| {
+                cx.collect(if k == 1 && !with_changelog {
+                    "single"
+                } else {
+                    "concurrent"
+                });
+                let tmp = tempfile::tempdir().unwrap();
+                let origin_dir = tmp.path().join("origin");
+                std::fs::create_dir_all(&origin_dir).unwrap();
+                let base = origin(&origin_dir, ahead);
+                let url = format!("file://{}", origin_dir.display());
+
+                let mut svc = GitService::new(CancellationToken::new());
+                svc.cache_dir = tmp.path().join("cache");
+                let inputs: Vec<GitInput> = (0..k)
+                    .map(|i| {
+                        GitInput::new(
+                            InputName::new(format!("in{i}")).unwrap(),
+                            GitRepo::generic(CloneUrl::new(url.clone()).unwrap()),
+                            Some(GitRef::new("main").unwrap()),
+                            GitRev::new(base.clone()).unwrap(),
+                            0,
+                            url.clone(),
+                        )
+                    })
+                    .collect();
+
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (statuses, changelog) = rt.block_on(async {
+                    let mut statuses = Vec::new();
+                    let checks = svc.check_updates(&inputs, |n, s| {
+                        if !matches!(s, UpdateStatus::Checking) {
+                            statuses.push((n, s));
+                        }
+                    });
+                    if with_changelog {
+                        let (_, cl) = tokio::join!(checks, svc.get_changelog(&inputs[0]));
+                        (statuses, Some(cl))
+                    } else {
+                        let _ = checks.await;
+                        (statuses, None)
+                    }
+                });
+
+                for (n, s) in &statuses {
+                    let ok = match s {
+                        UpdateStatus::UpToDate => ahead == 0,
+                        UpdateStatus::Behind(c) => *c == ahead,
+                        _ => false,
+                    };
+                    prop_assert!(
+                        ok,
+                        "check-correct: {} got {:?}, expected {} behind",
+                        n,
+                        s,
+                        ahead
+                    );
+                }
+                if let Some(cl) = changelog {
+                    prop_assert!(cl.is_ok(), "changelog-ok: {:?}", cl.err());
+                }
+            },
+        )
+        .example((1, 0, true))
+        .example((2, 0, false))
+        .runs(60)
+        .check();
     }
 }

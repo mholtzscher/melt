@@ -46,6 +46,7 @@ chrono = "0.4"
 dirs = "5"
 
 [dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear" }
 tempfile = "3"
 
 [profile.release]

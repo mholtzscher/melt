@@ -200,6 +200,8 @@ impl GitRepo {
                 LockUrl::new(format!("github:{}/{}/{}", owner, repo, rev))
             }
             Self::GitLab { host, owner, repo } if host.as_str() == "gitlab.com" => {
+                // Nested groups must be one path segment in the shorthand.
+                let owner = owner.as_str().replace('/', "%2F");
                 LockUrl::new(format!("gitlab:{}/{}/{}", owner, repo, rev))
             }
             Self::GitLab { host, owner, repo } => LockUrl::new(format!(

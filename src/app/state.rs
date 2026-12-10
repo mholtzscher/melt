@@ -242,7 +242,13 @@ impl LockTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangelogMode {
     Browsing,
-    ConfirmingLock { target: LockTarget },
+    ConfirmingLock {
+        target: LockTarget,
+    },
+    /// A lock for `target` is running; input is ignored until it finishes.
+    Locking {
+        target: LockTarget,
+    },
 }
 
 /// State for the changelog view
@@ -312,9 +318,25 @@ impl ChangelogState {
         matches!(self.mode, ChangelogMode::ConfirmingLock { .. })
     }
 
+    /// Check if a lock is running
+    pub fn is_locking(&self) -> bool {
+        matches!(self.mode, ChangelogMode::Locking { .. })
+    }
+
+    /// Mark the confirmed lock as running
+    pub fn start_locking(&mut self) {
+        if let ChangelogMode::ConfirmingLock { target } = &self.mode {
+            self.mode = ChangelogMode::Locking {
+                target: target.clone(),
+            };
+        }
+    }
+
     pub fn lock_target(&self) -> Option<&LockTarget> {
         match &self.mode {
-            ChangelogMode::ConfirmingLock { target } => Some(target),
+            ChangelogMode::ConfirmingLock { target } | ChangelogMode::Locking { target } => {
+                Some(target)
+            }
             ChangelogMode::Browsing => None,
         }
     }
@@ -325,7 +347,6 @@ impl ChangelogState {
 pub struct ChangelogLoadedData {
     pub input: GitInput,
     pub data: ChangelogData,
-    pub parent_list: ListState,
 }
 
 /// Messages from background tasks
@@ -339,8 +360,9 @@ pub enum TaskResult {
     ChangelogLoaded(Box<Result<ChangelogLoadedData, GitError>>),
     /// Lock completed
     LockComplete(Result<(), AppError>),
-    /// Status update for a single input
+    /// Status update for a single input from update check run `generation`
     InputStatus {
+        generation: u64,
         name: InputName,
         status: UpdateStatus,
     },

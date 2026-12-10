@@ -231,6 +231,40 @@ struct NixOriginal {
     host: Option<String>,
 }
 
+/// Follows chains longer than this are treated as broken (guards against cycles).
+const MAX_FOLLOWS_DEPTH: usize = 32;
+
+/// Resolve a lock-file input reference to a node name.
+///
+/// A reference is either a node name or a `follows` path of input names
+/// walked from the root node, e.g. `["home-manager", "nixpkgs"]`.
+fn resolve_input_node(
+    locks: &NixLocks,
+    reference: &serde_json::Value,
+    depth: usize,
+) -> Option<String> {
+    match reference {
+        serde_json::Value::String(node) => Some(node.clone()),
+        serde_json::Value::Array(path) => {
+            if depth > MAX_FOLLOWS_DEPTH {
+                return None;
+            }
+            let mut node = locks.root.clone();
+            for segment in path {
+                let next = locks
+                    .nodes
+                    .get(&node)?
+                    .inputs
+                    .as_ref()?
+                    .get(segment.as_str()?)?;
+                node = resolve_input_node(locks, next, depth + 1)?;
+            }
+            Some(node)
+        }
+        _ => None,
+    }
+}
+
 fn parse_metadata(path: PathBuf, metadata: NixFlakeMetadata) -> FlakeData {
     let root_node = metadata.locks.nodes.get(&metadata.locks.root);
     let mut inputs: Vec<FlakeInput> = root_node
@@ -239,12 +273,7 @@ fn parse_metadata(path: PathBuf, metadata: NixFlakeMetadata) -> FlakeData {
             inputs
                 .iter()
                 .filter_map(|(name, value)| {
-                    let node_name = match value {
-                        serde_json::Value::String(s) => s.clone(),
-                        serde_json::Value::Array(arr) => arr.first()?.as_str()?.to_string(),
-                        _ => return None,
-                    };
-
+                    let node_name = resolve_input_node(&metadata.locks, value, 0)?;
                     let node = metadata.locks.nodes.get(&node_name)?;
                     parse_input(name, node)
                 })
@@ -312,6 +341,23 @@ fn parse_owner_repo_from_url(url: &str) -> Option<(String, String)> {
     None
 }
 
+/// Parse the host from a git URL (`https://host/...`, `ssh://user@host:port/...`, `user@host:path`)
+fn parse_host_from_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    let authority = if let Some((_, rest)) = url.split_once("://") {
+        rest.split(['/', '?', '#']).next()?
+    } else {
+        // SCP-style: user@host:path
+        url.split_once(':')?.0
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
 #[derive(Debug, Clone)]
 enum RawInputParseResult {
     ActionableGit(GitInput),
@@ -377,7 +423,12 @@ fn parse_raw_input(name: &str, node: &NixNode) -> RawInputParseResult {
             let host = locked
                 .host
                 .clone()
-                .or_else(|| original.and_then(|o| o.host.clone()));
+                .or_else(|| original.and_then(|o| o.host.clone()))
+                // `type = "git"` locks carry the host only inside the URL.
+                .or_else(|| match type_ {
+                    "git" => url_for_parse.and_then(parse_host_from_url),
+                    _ => None,
+                });
             let reference = original.and_then(|o| o.reference.clone());
             let Some(rev) = locked.rev.clone().filter(|rev| !rev.trim().is_empty()) else {
                 return RawInputParseResult::DisplayOnly(FlakeInput::Other(OtherInput {
@@ -683,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_input_gitea_without_host_is_not_actionable_git() {
+    fn test_parse_input_git_url_gitea_takes_host_from_url() {
         let node = git_node(
             "git",
             Some("owner"),
@@ -692,8 +743,30 @@ mod tests {
             Some("https://gitea.example.org/owner/repo.git"),
             None,
         );
-        let input = parse_input("selfhosted", &node).unwrap();
-        assert!(matches!(input, FlakeInput::Other(_)));
+        let FlakeInput::Git(input) = parse_input("selfhosted", &node).unwrap() else {
+            panic!("expected an actionable git input");
+        };
+        assert_eq!(
+            input.clone_url().unwrap().as_str(),
+            "https://gitea.example.org/owner/repo.git"
+        );
+    }
+
+    #[test]
+    fn test_parse_host_from_url() {
+        assert_eq!(
+            parse_host_from_url("git+https://gitlab.gnome.org/GNOME/foo").as_deref(),
+            Some("gitlab.gnome.org")
+        );
+        assert_eq!(
+            parse_host_from_url("ssh://git@example.com:2222/o/r.git").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            parse_host_from_url("git@codeberg.org:o/r.git").as_deref(),
+            Some("codeberg.org")
+        );
+        assert_eq!(parse_host_from_url("https://"), None);
     }
 
     #[test]
@@ -745,5 +818,145 @@ mod tests {
         ));
         let input = parse_input("nixpkgs", &node).unwrap();
         assert!(matches!(input, FlakeInput::Git(_)));
+    }
+}
+
+#[cfg(test)]
+mod tear_props {
+    use super::*;
+    use serde_json::json;
+    use tear_pbt::prelude::*;
+
+    fn gh(owner: &str, rev: &str, inputs: serde_json::Value) -> serde_json::Value {
+        json!({
+            "inputs": inputs,
+            "locked": {"type": "github", "owner": owner, "repo": "r", "rev": rev, "lastModified": 0},
+            "original": {"type": "github", "owner": owner, "repo": "r"}
+        })
+    }
+
+    /// A root-level `follows` path must resolve by walking input names from
+    /// the root, the way Nix resolves it.
+    #[tear_pbt::test]
+    fn follows_input_shows_the_node_it_follows() {
+        let paths = gen::constant_from([
+            vec!["a"],
+            vec!["b"],
+            vec!["a", "nixpkgs"],
+            vec!["b", "nixpkgs"],
+        ]);
+        property(paths, |cx, path| {
+            cx.collect(&path.join("/"));
+            let lock = json!({
+                "locks": {
+                    "root": "root",
+                    "nodes": {
+                        "root": {"inputs": {"a": "a", "b": "b", "c": path}},
+                        "a": gh("a", "aaaaaaa1", json!({"nixpkgs": "nixpkgs"})),
+                        "b": gh("b", "bbbbbbb2", json!({"nixpkgs": "nixpkgs_2"})),
+                        "nixpkgs": gh("np1", "1111111a", json!({})),
+                        "nixpkgs_2": gh("np2", "2222222b", json!({})),
+                    }
+                }
+            });
+            let nodes = &lock["locks"]["nodes"];
+            let mut node = "root".to_string();
+            for seg in &path {
+                node = nodes[&node]["inputs"][*seg].as_str().unwrap().to_string();
+            }
+            let want = nodes[&node]["locked"]["rev"].as_str().unwrap().to_string();
+
+            let meta: NixFlakeMetadata = serde_json::from_value(lock).unwrap();
+            let flake = parse_metadata(PathBuf::from("/f"), meta);
+            let c = flake
+                .inputs
+                .iter()
+                .find(|i| i.name() == "c")
+                .expect("input c");
+            let FlakeInput::Git(g) = c else {
+                panic!("c is not git")
+            };
+            prop_assert_eq!(g.rev(), want.as_str(), "follows path {:?}", path);
+        })
+        .example(vec!["a", "nixpkgs"])
+        .check();
+    }
+
+    /// What `nix flake update --override-input` would fetch: (host, owner/repo path).
+    fn implied_by_lock_url(lock: &str) -> Option<(String, String)> {
+        if let Some(rest) = lock.strip_prefix("git+https://") {
+            let (hp, _) = rest.split_once("?rev=")?;
+            let (h, p) = hp.split_once('/')?;
+            return Some((h.to_string(), p.to_string()));
+        }
+        let (scheme, rest) = lock.split_once(':')?;
+        let host = match scheme {
+            "github" => "github.com",
+            "gitlab" => "gitlab.com",
+            "sourcehut" => "git.sr.ht",
+            _ => return None,
+        };
+        // Nix shorthand grammar: <owner>/<repo>/<rev>, each one path segment.
+        let segs: Vec<&str> = rest.split('/').collect();
+        if segs.len() != 3 {
+            return Some((
+                host.to_string(),
+                format!("<{} segments: {}>", segs.len(), rest),
+            ));
+        }
+        Some((
+            host.to_string(),
+            format!("{}/{}", segs[0].replace("%2F", "/"), segs[1]),
+        ))
+    }
+
+    /// A `type = "git"` input locked from a URL must lock back to the same repository.
+    #[tear_pbt::test]
+    fn git_url_input_locks_to_same_repository() {
+        let host = gen::constant_from([
+            "github.com",
+            "gitlab.com",
+            "gitlab.gnome.org",
+            "codeberg.org",
+            "git.sr.ht",
+            "git.example.org",
+        ]);
+        let owner = gen::constant_from(["o", "~o", "group/sub"]);
+        property((host, owner), |cx, (host, owner)| {
+            // Only GitLab has nested groups; only sourcehut uses ~owner.
+            assume!(owner != "group/sub" || host.contains("gitlab"));
+            assume!(owner != "~o" || host == "git.sr.ht");
+            cx.collect(&format!("{host} {owner}"));
+            let url = format!("https://{host}/{owner}/repo");
+            let node: NixNode = serde_json::from_value(json!({
+                "locked": {"type": "git", "url": url, "rev": "abc1234", "lastModified": 0},
+                "original": {"type": "git", "url": url}
+            }))
+            .unwrap();
+            let Some(FlakeInput::Git(g)) = parse_input("x", &node) else {
+                cx.collect("not actionable");
+                return;
+            };
+            // Plain git hosts have no lock URL; the UI warns instead of locking.
+            let Ok(lock) = g.lock_url(&GitRev::new("abc1234").unwrap()) else {
+                cx.collect("not lockable");
+                return;
+            };
+            let (h, p) = implied_by_lock_url(lock.as_str()).expect("parsable lock url");
+            let want_path = if host == "git.sr.ht" && !owner.starts_with('~') {
+                format!("~{owner}/repo")
+            } else {
+                format!("{owner}/repo")
+            };
+            prop_assert_eq!(
+                (h.as_str(), p.as_str()),
+                (host, want_path.as_str()),
+                "lock url {}",
+                lock
+            );
+        })
+        .example(("gitlab.gnome.org", "o"))
+        .example(("gitlab.com", "group/sub"))
+        .check();
     }
 }
